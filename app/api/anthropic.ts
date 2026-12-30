@@ -6,9 +6,9 @@ import {
   ServiceProvider,
   ModelProvider,
 } from "@/app/constant";
-import { prettyObject } from "@/app/utils/format";
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "./auth";
+import { resolveCredential } from "@/app/api/auth";
+import { fetchProvider } from "@/app/api/common";
 import { isModelNotavailableInServer } from "@/app/utils/model";
 import { cloudflareAIGatewayUrl } from "@/app/utils/cloudflare";
 
@@ -18,8 +18,6 @@ export async function handle(
   req: NextRequest,
   { params }: { params: { path: string[] } },
 ) {
-  console.log("[Anthropic Route] params ", params);
-
   if (req.method === "OPTIONS") {
     return NextResponse.json({ body: "OK" }, { status: 200 });
   }
@@ -27,7 +25,6 @@ export async function handle(
   const subpath = params.path.join("/");
 
   if (!ALLOWD_PATH.has(subpath)) {
-    console.log("[Anthropic Route] forbidden path ", subpath);
     return NextResponse.json(
       {
         error: true,
@@ -39,38 +36,29 @@ export async function handle(
     );
   }
 
-  const authResult = auth(req, ModelProvider.Claude);
+  const authResult = resolveCredential(req, ModelProvider.Claude);
   if (authResult.error) {
     return NextResponse.json(authResult, {
-      status: 401,
+      status: authResult.status,
     });
   }
 
   try {
-    const response = await request(req);
-    return response;
-  } catch (e) {
-    console.error("[Anthropic] ", e);
-    return NextResponse.json(prettyObject(e));
+    return await request(req, authResult.token);
+  } catch {
+    return NextResponse.json(
+      { error: true, msg: "Provider unavailable" },
+      { status: 502 },
+    );
   }
 }
 
 const serverConfig = getServerSideConfig();
 
-async function request(req: NextRequest) {
-  const controller = new AbortController();
-
-  let authHeaderName = "x-api-key";
-  let authValue =
-    req.headers.get(authHeaderName) ||
-    req.headers.get("Authorization")?.replaceAll("Bearer ", "").trim() ||
-    serverConfig.anthropicApiKey ||
-    "";
-
+async function request(req: NextRequest, authValue: string) {
   let path = `${req.nextUrl.pathname}`.replaceAll(ApiPath.Anthropic, "");
 
-  let baseUrl =
-    serverConfig.anthropicUrl || serverConfig.baseUrl || ANTHROPIC_BASE_URL;
+  let baseUrl = serverConfig.anthropicUrl || ANTHROPIC_BASE_URL;
 
   if (!baseUrl.startsWith("http")) {
     baseUrl = `https://${baseUrl}`;
@@ -80,25 +68,15 @@ async function request(req: NextRequest) {
     baseUrl = baseUrl.slice(0, -1);
   }
 
-  console.log("[Proxy] ", path);
-  console.log("[Base Url]", baseUrl);
-
-  const timeoutId = setTimeout(
-    () => {
-      controller.abort();
-    },
-    10 * 60 * 1000,
-  );
-
   // try rebuild url, when using cloudflare ai gateway in server
   const fetchUrl = cloudflareAIGatewayUrl(`${baseUrl}${path}`);
 
-  const fetchOptions: RequestInit = {
+  const fetchOptions: RequestInit & { duplex: "half" } = {
     headers: {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
       "anthropic-dangerous-direct-browser-access": "true",
-      [authHeaderName]: authValue,
+      "x-api-key": authValue,
       "anthropic-version":
         req.headers.get("anthropic-version") ||
         serverConfig.anthropicApiVersion ||
@@ -106,10 +84,7 @@ async function request(req: NextRequest) {
     },
     method: req.method,
     body: req.body,
-    redirect: "manual",
-    // @ts-ignore
     duplex: "half",
-    signal: controller.signal,
   };
 
   // #1815 try to refuse some request to some models
@@ -138,33 +113,12 @@ async function request(req: NextRequest) {
           },
         );
       }
-    } catch (e) {
-      console.error(`[Anthropic] filter`, e);
+    } catch {
+      return NextResponse.json(
+        { error: true, msg: "Invalid request" },
+        { status: 400 },
+      );
     }
   }
-  // console.log("[Anthropic request]", fetchOptions.headers, req.method);
-  try {
-    const res = await fetch(fetchUrl, fetchOptions);
-
-    // console.log(
-    //   "[Anthropic response]",
-    //   res.status,
-    //   "   ",
-    //   res.headers,
-    //   res.url,
-    // );
-    // to prevent browser prompt for credentials
-    const newHeaders = new Headers(res.headers);
-    newHeaders.delete("www-authenticate");
-    // to disable nginx buffering
-    newHeaders.set("X-Accel-Buffering", "no");
-
-    return new Response(res.body, {
-      status: res.status,
-      statusText: res.statusText,
-      headers: newHeaders,
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  return fetchProvider(fetchUrl, fetchOptions);
 }

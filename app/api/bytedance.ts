@@ -5,42 +5,36 @@ import {
   ModelProvider,
   ServiceProvider,
 } from "@/app/constant";
-import { prettyObject } from "@/app/utils/format";
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/app/api/auth";
+import { resolveCredential } from "@/app/api/auth";
+import { fetchProvider } from "@/app/api/common";
 import { isModelNotavailableInServer } from "@/app/utils/model";
 
 const serverConfig = getServerSideConfig();
 
-export async function handle(
-  req: NextRequest,
-  { params }: { params: { path: string[] } },
-) {
-  console.log("[ByteDance Route] params ", params);
-
+export async function handle(req: NextRequest) {
   if (req.method === "OPTIONS") {
     return NextResponse.json({ body: "OK" }, { status: 200 });
   }
 
-  const authResult = auth(req, ModelProvider.Doubao);
+  const authResult = resolveCredential(req, ModelProvider.Doubao);
   if (authResult.error) {
     return NextResponse.json(authResult, {
-      status: 401,
+      status: authResult.status,
     });
   }
 
   try {
-    const response = await request(req);
-    return response;
-  } catch (e) {
-    console.error("[ByteDance] ", e);
-    return NextResponse.json(prettyObject(e));
+    return await request(req, authResult.token);
+  } catch {
+    return NextResponse.json(
+      { error: true, msg: "Provider unavailable" },
+      { status: 502 },
+    );
   }
 }
 
-async function request(req: NextRequest) {
-  const controller = new AbortController();
-
+async function request(req: NextRequest, token: string) {
   let path = `${req.nextUrl.pathname}`.replaceAll(ApiPath.ByteDance, "");
 
   let baseUrl = serverConfig.bytedanceUrl || BYTEDANCE_BASE_URL;
@@ -53,29 +47,16 @@ async function request(req: NextRequest) {
     baseUrl = baseUrl.slice(0, -1);
   }
 
-  console.log("[Proxy] ", path);
-  console.log("[Base Url]", baseUrl);
-
-  const timeoutId = setTimeout(
-    () => {
-      controller.abort();
-    },
-    10 * 60 * 1000,
-  );
-
   const fetchUrl = `${baseUrl}${path}`;
 
-  const fetchOptions: RequestInit = {
+  const fetchOptions: RequestInit & { duplex: "half" } = {
     headers: {
       "Content-Type": "application/json",
-      Authorization: req.headers.get("Authorization") ?? "",
+      Authorization: `Bearer ${token}`,
     },
     method: req.method,
     body: req.body,
-    redirect: "manual",
-    // @ts-ignore
     duplex: "half",
-    signal: controller.signal,
   };
 
   // #1815 try to refuse some request to some models
@@ -104,26 +85,13 @@ async function request(req: NextRequest) {
           },
         );
       }
-    } catch (e) {
-      console.error(`[ByteDance] filter`, e);
+    } catch {
+      return NextResponse.json(
+        { error: true, msg: "Invalid request" },
+        { status: 400 },
+      );
     }
   }
 
-  try {
-    const res = await fetch(fetchUrl, fetchOptions);
-
-    // to prevent browser prompt for credentials
-    const newHeaders = new Headers(res.headers);
-    newHeaders.delete("www-authenticate");
-    // to disable nginx buffering
-    newHeaders.set("X-Accel-Buffering", "no");
-
-    return new Response(res.body, {
-      status: res.status,
-      statusText: res.statusText,
-      headers: newHeaders,
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  return fetchProvider(fetchUrl, fetchOptions);
 }

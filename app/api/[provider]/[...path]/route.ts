@@ -14,49 +14,66 @@ import { handle as deepseekHandler } from "../../deepseek";
 import { handle as siliconflowHandler } from "../../siliconflow";
 import { handle as xaiHandler } from "../../xai";
 import { handle as chatglmHandler } from "../../glm";
-import { handle as proxyHandler } from "../../proxy";
 import { handle as ai302Handler } from "../../302ai";
 
 async function handle(
   req: NextRequest,
-  { params }: { params: { provider: string; path: string[] } },
+  context: { params: Promise<{ provider: string; path: string[] }> },
 ) {
+  const params = await context.params;
   const apiPath = `/api/${params.provider}`;
-  console.log(`[${params.provider} Route] params `, params);
+
+  if (
+    req.headers.has("x-base-url") ||
+    !req.nextUrl.pathname.startsWith(apiPath + "/")
+  ) {
+    return Response.json(
+      { error: true, msg: "Unsupported route" },
+      { status: 404 },
+    );
+  }
+
   switch (apiPath) {
     case ApiPath.Azure:
       return azureHandler(req, { params });
     case ApiPath.Google:
-      return googleHandler(req, { params });
+      return googleHandler(req);
     case ApiPath.Anthropic:
       return anthropicHandler(req, { params });
     case ApiPath.Baidu:
-      return baiduHandler(req, { params });
+      return baiduHandler(req);
     case ApiPath.ByteDance:
-      return bytedanceHandler(req, { params });
+      return bytedanceHandler(req);
     case ApiPath.Alibaba:
-      return alibabaHandler(req, { params });
+      return alibabaHandler(req);
     // case ApiPath.Tencent: using "/api/tencent"
     case ApiPath.Moonshot:
-      return moonshotHandler(req, { params });
+      return moonshotHandler(req);
     case ApiPath.Stability:
-      return stabilityHandler(req, { params });
+      return stabilityHandler(req);
     case ApiPath.Iflytek:
-      return iflytekHandler(req, { params });
+      return iflytekHandler(req);
     case ApiPath.DeepSeek:
-      return deepseekHandler(req, { params });
+      return deepseekHandler(req);
     case ApiPath.XAI:
-      return xaiHandler(req, { params });
+      return xaiHandler(req);
     case ApiPath.ChatGLM:
-      return chatglmHandler(req, { params });
+      return chatglmHandler(req);
     case ApiPath.SiliconFlow:
-      return siliconflowHandler(req, { params });
+      return siliconflowHandler(req);
     case ApiPath.OpenAI:
       return openaiHandler(req, { params });
     case ApiPath["302.AI"]:
-      return ai302Handler(req, { params });
+      return ai302Handler(req);
     default:
-      return proxyHandler(req, { params });
+      // Never relay an unknown provider, even if a server key is configured.
+      return Response.json(
+        { error: true, msg: "Unknown provider" },
+        {
+          status: 404,
+          headers: { "Cache-Control": "private, no-store" },
+        },
+      );
   }
 }
 

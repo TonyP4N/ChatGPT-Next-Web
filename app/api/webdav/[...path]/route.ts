@@ -19,11 +19,12 @@ const normalizeUrl = (url: string) => {
 
 async function handle(
   req: NextRequest,
-  { params }: { params: { path: string[] } },
+  context: { params: Promise<{ path: string[] }> },
 ) {
   if (req.method === "OPTIONS") {
     return NextResponse.json({ body: "OK" }, { status: 200 });
   }
+  const params = await context.params;
   const folder = STORAGE_KEY;
   const fileName = `${folder}/backup.json`;
 
@@ -40,10 +41,16 @@ async function handle(
 
       return (
         normalizedEndpoint &&
-        normalizedEndpoint.hostname === normalizedAllowedEndpoint?.hostname &&
-        normalizedEndpoint.pathname.startsWith(
-          normalizedAllowedEndpoint.pathname,
-        )
+        normalizedEndpoint.protocol === "https:" &&
+        !normalizedEndpoint.username &&
+        !normalizedEndpoint.password &&
+        !normalizedEndpoint.search &&
+        !normalizedEndpoint.hash &&
+        normalizedEndpoint.origin === normalizedAllowedEndpoint?.origin &&
+        (normalizedEndpoint.pathname === normalizedAllowedEndpoint.pathname ||
+          normalizedEndpoint.pathname.startsWith(
+            normalizedAllowedEndpoint.pathname.replace(/\/?$/, "/"),
+          ))
       );
     })
   ) {
@@ -65,62 +72,16 @@ async function handle(
   const endpointPath = params.path.join("/");
   const targetPath = `${endpoint}${endpointPath}`;
 
-  // only allow MKCOL, GET, PUT
-  if (
-    proxy_method !== "MKCOL" &&
-    proxy_method !== "GET" &&
-    proxy_method !== "PUT"
-  ) {
+  const allowed =
+    (proxy_method === "MKCOL" && endpointPath === folder) ||
+    ((proxy_method === "GET" || proxy_method === "PUT") &&
+      endpointPath === fileName);
+  if (!allowed) {
     return NextResponse.json(
-      {
-        error: true,
-        msg: "you are not allowed to request " + targetPath,
-      },
-      {
-        status: 403,
-      },
+      { error: true, msg: "Invalid operation" },
+      { status: 403 },
     );
   }
-
-  // for MKCOL request, only allow request ${folder}
-  if (proxy_method === "MKCOL" && !targetPath.endsWith(folder)) {
-    return NextResponse.json(
-      {
-        error: true,
-        msg: "you are not allowed to request " + targetPath,
-      },
-      {
-        status: 403,
-      },
-    );
-  }
-
-  // for GET request, only allow request ending with fileName
-  if (proxy_method === "GET" && !targetPath.endsWith(fileName)) {
-    return NextResponse.json(
-      {
-        error: true,
-        msg: "you are not allowed to request " + targetPath,
-      },
-      {
-        status: 403,
-      },
-    );
-  }
-
-  //   for PUT request, only allow request ending with fileName
-  if (proxy_method === "PUT" && !targetPath.endsWith(fileName)) {
-    return NextResponse.json(
-      {
-        error: true,
-        msg: "you are not allowed to request " + targetPath,
-      },
-      {
-        status: 403,
-      },
-    );
-  }
-
   const targetUrl = targetPath;
 
   const method = proxy_method || req.method;
@@ -128,36 +89,25 @@ async function handle(
     method?.toLowerCase() ?? "",
   );
 
-  const fetchOptions: RequestInit = {
+  const fetchOptions: RequestInit & { duplex: "half" } = {
     headers: {
       authorization: req.headers.get("authorization") ?? "",
     },
     body: shouldNotHaveBody ? null : req.body,
-    redirect: "manual",
+    redirect: "error",
+    cache: "no-store",
     method,
-    // @ts-ignore
     duplex: "half",
   };
 
-  let fetchResult;
-
   try {
-    fetchResult = await fetch(targetUrl, fetchOptions);
-  } finally {
-    console.log(
-      "[Any Proxy]",
-      targetUrl,
-      {
-        method: method,
-      },
-      {
-        status: fetchResult?.status,
-        statusText: fetchResult?.statusText,
-      },
+    return await fetch(targetUrl, fetchOptions);
+  } catch {
+    return NextResponse.json(
+      { error: true, msg: "Sync unavailable" },
+      { status: 502 },
     );
   }
-
-  return fetchResult;
 }
 
 export const PUT = handle;

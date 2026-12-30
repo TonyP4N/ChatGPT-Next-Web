@@ -345,7 +345,7 @@ export class MsEdgeTTS {
       });
 
       readable.on("end", () => {
-        resolve(Buffer.concat(data).buffer);
+        resolve(Uint8Array.from(Buffer.concat(data)).buffer);
       });
 
       readable.on("error", (err) => {

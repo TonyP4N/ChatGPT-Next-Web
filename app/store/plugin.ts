@@ -5,7 +5,6 @@ import { createPersistStore } from "../utils/store";
 import { getClientConfig } from "../config/client";
 import yaml from "js-yaml";
 import { adapter, getOperationId } from "../utils";
-import { useAccessStore } from "./access";
 
 const isApp = getClientConfig()?.isApp !== false;
 
@@ -49,27 +48,18 @@ export const FunctionToolService = {
       plugin?.authType == "basic"
         ? `Basic ${plugin?.authToken}`
         : plugin?.authType == "bearer"
-        ? `Bearer ${plugin?.authToken}`
-        : plugin?.authToken;
+          ? `Bearer ${plugin?.authToken}`
+          : plugin?.authToken;
     const authLocation = plugin?.authLocation || "header";
     const definition = yaml.load(plugin.content) as any;
-    const serverURL = definition?.servers?.[0]?.url;
-    const baseURL = !isApp ? "/api/proxy" : serverURL;
-    const headers: Record<string, string | undefined> = {
-      "X-Base-URL": !isApp ? serverURL : undefined,
-    };
-    if (authLocation == "header") {
+    // Plugins may use only their own credentials, never a model provider key.
+    const baseURL = definition?.servers?.[0]?.url;
+    const headers: Record<string, string | undefined> = {};
+    if (authLocation === "header" && tokenValue) {
       headers[headerName] = tokenValue;
     }
-    // try using openaiApiKey for Dalle3 Plugin.
-    if (!tokenValue && plugin.id === "dalle3") {
-      const openaiApiKey = useAccessStore.getState().openaiApiKey;
-      if (openaiApiKey) {
-        headers[headerName] = `Bearer ${openaiApiKey}`;
-      }
-    }
     const api = new OpenAPIClientAxios({
-      definition: yaml.load(plugin.content) as any,
+      definition,
       axiosConfigDefaults: {
         adapter: (window.__TAURI__ ? adapter : ["xhr"]) as any,
         baseURL,
@@ -125,6 +115,12 @@ export const FunctionToolService = {
       funcs: operations.reduce((s, o) => {
         // @ts-ignore
         s[getOperationId(o)] = function (args) {
+          if (!isApp) {
+            const url = new URL(baseURL);
+            if (url.protocol !== "https:" || url.username || url.password) {
+              throw new Error("Invalid plugin endpoint");
+            }
+          }
           const parameters: Record<string, any> = {};
           if (o.parameters instanceof Array) {
             o.parameters.forEach((p) => {
@@ -244,8 +240,15 @@ export const usePluginStore = createPersistStore(
               // skip get schema
               state.get(item.id)
                 ? item
-                : fetch(item.schema)
-                    .then((res) => res.text())
+                : fetch(item.schema, {
+                    credentials: "omit",
+                    redirect: "error",
+                    referrerPolicy: "no-referrer",
+                  })
+                    .then((res) => {
+                      if (!res.ok) throw new Error("Plugin unavailable");
+                      return res.text();
+                    })
                     .then((content) => ({
                       ...item,
                       content,

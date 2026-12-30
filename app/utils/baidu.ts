@@ -11,13 +11,17 @@ export async function getAccessToken(
   expires_in: number;
   error?: number;
 }> {
-  const res = await fetch(
-    `${BAIDU_OATUH_URL}?grant_type=client_credentials&client_id=${clientId}&client_secret=${clientSecret}`,
-    {
-      method: "POST",
-      mode: "cors",
-    },
-  );
+  const res = await fetch(BAIDU_OATUH_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: clientId,
+      client_secret: clientSecret,
+    }),
+    redirect: "error",
+    cache: "no-store",
+  });
   const resJson = await res.json();
   return resJson;
 }

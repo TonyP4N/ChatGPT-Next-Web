@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 async function handle(
   req: NextRequest,
-  { params }: { params: { action: string; key: string[] } },
+  context: { params: Promise<{ action: string; key: string[] }> },
 ) {
   const requestUrl = new URL(req.url);
   const endpoint = requestUrl.searchParams.get("endpoint");
@@ -10,13 +10,31 @@ async function handle(
   if (req.method === "OPTIONS") {
     return NextResponse.json({ body: "OK" }, { status: 200 });
   }
-  const [...key] = params.key;
+  const params = await context.params;
   // only allow to request to *.upstash.io
-  if (!endpoint || !new URL(endpoint).hostname.endsWith(".upstash.io")) {
+  let url: URL;
+  try {
+    url = new URL(endpoint ?? "");
+  } catch {
+    return NextResponse.json(
+      { error: true, msg: "Invalid endpoint" },
+      { status: 400 },
+    );
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.port ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash ||
+    !url.hostname.endsWith(".upstash.io")
+  ) {
     return NextResponse.json(
       {
         error: true,
-        msg: "you are not allowed to request " + params.key.join("/"),
+        msg: "Invalid endpoint",
       },
       {
         status: 403,
@@ -26,11 +44,10 @@ async function handle(
 
   // only allow upstash get and set method
   if (params.action !== "get" && params.action !== "set") {
-    console.log("[Upstash Route] forbidden action ", params.action);
     return NextResponse.json(
       {
         error: true,
-        msg: "you are not allowed to request " + params.action,
+        msg: "Invalid action",
       },
       {
         status: 403,
@@ -38,32 +55,38 @@ async function handle(
     );
   }
 
-  const targetUrl = `${endpoint}/${params.action}/${params.key.join("/")}`;
+  if (params.key.some((key) => !key || key === "." || key === "..")) {
+    return NextResponse.json(
+      { error: true, msg: "Invalid key" },
+      { status: 400 },
+    );
+  }
+  const targetUrl = `${url.origin}/${params.action}/${params.key.map(encodeURIComponent).join("/")}`;
 
   const method = req.method;
   const shouldNotHaveBody = ["get", "head"].includes(
     method?.toLowerCase() ?? "",
   );
 
-  const fetchOptions: RequestInit = {
+  const fetchOptions: RequestInit & { duplex: "half" } = {
     headers: {
       authorization: req.headers.get("authorization") ?? "",
     },
     body: shouldNotHaveBody ? null : req.body,
     method,
-    // @ts-ignore
+    redirect: "error",
+    cache: "no-store",
     duplex: "half",
   };
 
-  console.log("[Upstash Proxy]", targetUrl, fetchOptions);
-  const fetchResult = await fetch(targetUrl, fetchOptions);
-
-  console.log("[Any Proxy]", targetUrl, {
-    status: fetchResult.status,
-    statusText: fetchResult.statusText,
-  });
-
-  return fetchResult;
+  try {
+    return await fetch(targetUrl, fetchOptions);
+  } catch {
+    return NextResponse.json(
+      { error: true, msg: "Sync unavailable" },
+      { status: 502 },
+    );
+  }
 }
 
 export const POST = handle;

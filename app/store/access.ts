@@ -19,7 +19,6 @@ import {
   SILICONFLOW_BASE_URL,
   AI302_BASE_URL,
 } from "../constant";
-import { getHeaders } from "../client/api";
 import { getClientConfig } from "../config/client";
 import { createPersistStore } from "../utils/store";
 import { ensure } from "../utils/clone";
@@ -144,7 +143,7 @@ const DEFAULT_ACCESS_STATE = {
   hideUserApiKey: false,
   hideBalanceQuery: false,
   disableGPT4: false,
-  disableFastLink: false,
+  disableFastLink: true,
   customModels: "",
   defaultModel: "",
   visionModels: "",
@@ -254,10 +253,8 @@ export const useAccessStore = createPersistStore(
       fetchState = 1;
       fetch("/api/config", {
         method: "post",
-        body: null,
-        headers: {
-          ...getHeaders(),
-        },
+        cache: "no-store",
+        credentials: "omit",
       })
         .then((res) => res.json())
         .then((res) => {
@@ -271,7 +268,6 @@ export const useAccessStore = createPersistStore(
           return res;
         })
         .then((res: DangerConfig) => {
-          console.log("[Config] got config from server", res);
           set(() => ({ ...res }));
         })
         .catch(() => {

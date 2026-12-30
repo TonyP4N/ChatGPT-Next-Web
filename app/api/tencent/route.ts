@@ -1,35 +1,31 @@
 import { getServerSideConfig } from "@/app/config/server";
 import { TENCENT_BASE_URL, ModelProvider } from "@/app/constant";
-import { prettyObject } from "@/app/utils/format";
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/app/api/auth";
+import { resolveCredential } from "@/app/api/auth";
+import { fetchProvider } from "@/app/api/common";
 import { getHeader } from "@/app/utils/tencent";
 
 const serverConfig = getServerSideConfig();
 
-async function handle(
-  req: NextRequest,
-  { params }: { params: { path: string[] } },
-) {
-  console.log("[Tencent Route] params ", params);
-
+async function handle(req: NextRequest) {
   if (req.method === "OPTIONS") {
     return NextResponse.json({ body: "OK" }, { status: 200 });
   }
 
-  const authResult = auth(req, ModelProvider.Hunyuan);
+  const authResult = resolveCredential(req, ModelProvider.Hunyuan);
   if (authResult.error) {
     return NextResponse.json(authResult, {
-      status: 401,
+      status: authResult.status,
     });
   }
 
   try {
-    const response = await request(req);
-    return response;
-  } catch (e) {
-    console.error("[Tencent] ", e);
-    return NextResponse.json(prettyObject(e));
+    return await request(req);
+  } catch {
+    return NextResponse.json(
+      { error: true, msg: "Provider unavailable" },
+      { status: 502 },
+    );
   }
 }
 
@@ -58,8 +54,6 @@ export const preferredRegion = [
 ];
 
 async function request(req: NextRequest) {
-  const controller = new AbortController();
-
   let baseUrl = serverConfig.tencentUrl || TENCENT_BASE_URL;
 
   if (!baseUrl.startsWith("http")) {
@@ -70,15 +64,6 @@ async function request(req: NextRequest) {
     baseUrl = baseUrl.slice(0, -1);
   }
 
-  console.log("[Base Url]", baseUrl);
-
-  const timeoutId = setTimeout(
-    () => {
-      controller.abort();
-    },
-    10 * 60 * 1000,
-  );
-
   const fetchUrl = baseUrl;
 
   const body = await req.text();
@@ -87,31 +72,12 @@ async function request(req: NextRequest) {
     serverConfig.tencentSecretId as string,
     serverConfig.tencentSecretKey as string,
   );
-  const fetchOptions: RequestInit = {
+  const fetchOptions: RequestInit & { duplex: "half" } = {
     headers,
     method: req.method,
     body,
-    redirect: "manual",
-    // @ts-ignore
     duplex: "half",
-    signal: controller.signal,
   };
 
-  try {
-    const res = await fetch(fetchUrl, fetchOptions);
-
-    // to prevent browser prompt for credentials
-    const newHeaders = new Headers(res.headers);
-    newHeaders.delete("www-authenticate");
-    // to disable nginx buffering
-    newHeaders.set("X-Accel-Buffering", "no");
-
-    return new Response(res.body, {
-      status: res.status,
-      statusText: res.statusText,
-      headers: newHeaders,
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  return fetchProvider(fetchUrl, fetchOptions);
 }

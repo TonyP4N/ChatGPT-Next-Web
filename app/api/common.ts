@@ -1,186 +1,201 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSideConfig } from "../config/server";
-import { OPENAI_BASE_URL, ServiceProvider } from "../constant";
-import { cloudflareAIGatewayUrl } from "../utils/cloudflare";
+import {
+  ModelProvider,
+  OPENAI_BASE_URL,
+  OpenaiPath,
+  ServiceProvider,
+} from "../constant";
 import { getModelProvider, isModelNotavailableInServer } from "../utils/model";
+import { resolveCredential } from "./auth";
 
-const serverConfig = getServerSideConfig();
+const endpoints = new Map<string, string>([
+  [OpenaiPath.ChatPath, "POST"],
+  [OpenaiPath.SpeechPath, "POST"],
+  [OpenaiPath.ImagePath, "POST"],
+  [OpenaiPath.ListModelPath, "GET"],
+  [OpenaiPath.UsagePath, "GET"],
+  [OpenaiPath.SubsPath, "GET"],
+]);
 
-export async function requestOpenai(req: NextRequest) {
-  const controller = new AbortController();
-
-  const isAzure = req.nextUrl.pathname.includes("azure/deployments");
-
-  var authValue,
-    authHeaderName = "";
-  if (isAzure) {
-    authValue =
-      req.headers
-        .get("Authorization")
-        ?.trim()
-        .replaceAll("Bearer ", "")
-        .trim() ?? "";
-
-    authHeaderName = "api-key";
-  } else {
-    authValue = req.headers.get("Authorization") ?? "";
-    authHeaderName = "Authorization";
-  }
-
-  let path = `${req.nextUrl.pathname}`.replaceAll("/api/openai/", "");
-
-  let baseUrl =
-    (isAzure ? serverConfig.azureUrl : serverConfig.baseUrl) || OPENAI_BASE_URL;
-
-  if (!baseUrl.startsWith("http")) {
-    baseUrl = `https://${baseUrl}`;
-  }
-
-  if (baseUrl.endsWith("/")) {
-    baseUrl = baseUrl.slice(0, -1);
-  }
-
-  console.log("[Proxy] ", path);
-  console.log("[Base Url]", baseUrl);
-
-  const timeoutId = setTimeout(
-    () => {
-      controller.abort();
+function fail(status: number, msg: string) {
+  return NextResponse.json(
+    { error: true, msg },
+    {
+      status,
+      headers: { "Cache-Control": "private, no-store" },
     },
-    10 * 60 * 1000,
   );
+}
 
-  if (isAzure) {
-    const azureApiVersion =
-      req?.nextUrl?.searchParams?.get("api-version") ||
-      serverConfig.azureApiVersion;
-    baseUrl = baseUrl.split("/deployments").shift() as string;
-    path = `${req.nextUrl.pathname.replaceAll(
-      "/api/azure/",
-      "",
-    )}?api-version=${azureApiVersion}`;
+type Config = ReturnType<typeof getServerSideConfig>;
 
-    // Forward compatibility:
-    // if display_name(deployment_name) not set, and '{deploy-id}' in AZURE_URL
-    // then using default '{deploy-id}'
-    if (serverConfig.customModels && serverConfig.azureUrl) {
-      const modelName = path.split("/")[1];
-      let realDeployName = "";
-      serverConfig.customModels
-        .split(",")
-        .filter((v) => !!v && !v.startsWith("-") && v.includes(modelName))
-        .forEach((m) => {
-          const [fullName, displayName] = m.split("=");
-          const [_, providerName] = getModelProvider(fullName);
-          if (providerName === "azure" && !displayName) {
-            const [_, deployId] = (serverConfig?.azureUrl ?? "").split(
-              "deployments/",
-            );
-            if (deployId) {
-              realDeployName = deployId;
-            }
-          }
-        });
-      if (realDeployName) {
-        console.log("[Replace with DeployId", realDeployName);
-        path = path.replaceAll(modelName, realDeployName);
+function azureEndpoint(req: NextRequest, path: string, config: Config) {
+  const match =
+    /^deployments\/([\w.-]+)\/(chat\/completions|images\/generations)$/.exec(
+      path,
+    );
+  if (!config.azureUrl || !match || req.method !== "POST") return;
+  const url = new URL(config.azureUrl);
+  if (
+    url.protocol !== "https:" ||
+    !url.hostname.endsWith(".openai.azure.com") ||
+    url.username ||
+    url.password ||
+    url.port ||
+    url.search ||
+    url.hash
+  )
+    return;
+
+  let deployment = match[1];
+  const configured = url.pathname.split("/deployments/")[1]?.split("/")[0];
+  // Keep the configured Azure deployment alias when using a model mapping.
+  if (
+    configured &&
+    config.customModels
+      .split(",")
+      .some(
+        (entry) =>
+          !entry.startsWith("-") &&
+          !entry.includes("=") &&
+          entry.includes(deployment) &&
+          getModelProvider(entry)[1] === "azure",
+      )
+  )
+    deployment = configured;
+  const version =
+    req.nextUrl.searchParams.get("api-version") || config.azureApiVersion;
+  if (
+    !version ||
+    !/^[a-zA-Z0-9.-]+$/.test(version) ||
+    !/^[\w-][\w.-]*$/.test(deployment)
+  )
+    return;
+  url.pathname = "/openai/deployments/" + deployment + "/" + match[2];
+  url.searchParams.set("api-version", version);
+  return url;
+}
+
+export async function requestOpenai(
+  req: NextRequest,
+  path: string,
+  provider: "openai" | "azure",
+) {
+  const azure = provider === "azure";
+  if (!azure && !endpoints.has(path)) return fail(403, "Unsupported endpoint");
+  if (!azure && endpoints.get(path) !== req.method)
+    return fail(405, "Unsupported method");
+
+  const credential = resolveCredential(
+    req,
+    azure ? "azure" : ModelProvider.GPT,
+  );
+  if (credential.error) return fail(credential.status, credential.msg);
+  const config = getServerSideConfig();
+
+  // Only the canonical, allowlisted operation is used to construct the URL.
+  // Never take the destination, redirects or outgoing headers from the caller.
+  const target = azure
+    ? azureEndpoint(req, path, config)
+    : new URL("/" + path, OPENAI_BASE_URL);
+  if (!target) return fail(403, "Unsupported endpoint");
+  if (
+    !azure &&
+    (path === OpenaiPath.UsagePath || path === OpenaiPath.SubsPath)
+  ) {
+    if (config.hideBalanceQuery) return fail(403, "Balance query disabled");
+    if (path === OpenaiPath.UsagePath) {
+      for (const name of ["start_date", "end_date"]) {
+        const value = req.nextUrl.searchParams.get(name);
+        if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value))
+          return fail(400, "Invalid date");
+        target.searchParams.set(name, value);
       }
     }
   }
+  if (
+    !azure &&
+    config.baseUrl &&
+    config.baseUrl.replace(/\/+$/, "") !== OPENAI_BASE_URL
+  ) {
+    return fail(503, "Unsupported OpenAI endpoint configuration");
+  }
 
-  const fetchUrl = cloudflareAIGatewayUrl(`${baseUrl}/${path}`);
-  console.log("fetchUrl", fetchUrl);
-  const fetchOptions: RequestInit = {
-    headers: {
-      "Content-Type": "application/json",
-      "Cache-Control": "no-store",
-      [authHeaderName]: authValue,
-      ...(serverConfig.openaiOrgId && {
-        "OpenAI-Organization": serverConfig.openaiOrgId,
-      }),
-    },
-    method: req.method,
-    body: req.body,
-    // to fix #2485: https://stackoverflow.com/questions/55920957/cloudflare-worker-typeerror-one-time-use-body
-    redirect: "manual",
-    // @ts-ignore
-    duplex: "half",
-    signal: controller.signal,
-  };
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (azure) {
+    headers.set("api-key", credential.token);
+  } else {
+    headers.set("Authorization", "Bearer " + credential.token);
+    if (credential.system && config.openaiOrgId) {
+      headers.set("OpenAI-Organization", config.openaiOrgId);
+    }
+  }
 
-  // #1815 try to refuse gpt4 request
-  if (serverConfig.customModels && req.body) {
+  let body: BodyInit | null = req.body;
+  if (config.customModels && req.body) {
     try {
-      const clonedBody = await req.text();
-      fetchOptions.body = clonedBody;
-
-      const jsonBody = JSON.parse(clonedBody) as { model?: string };
-
-      // not undefined and is false
+      const text = await req.text();
+      const model = JSON.parse(text)?.model;
+      if (typeof model !== "string" || !model)
+        return fail(400, "Missing model");
       if (
-        isModelNotavailableInServer(
-          serverConfig.customModels,
-          jsonBody?.model as string,
-          [
-            ServiceProvider.OpenAI,
-            ServiceProvider.Azure,
-            jsonBody?.model as string, // support provider-unspecified model
-          ],
-        )
-      ) {
-        return NextResponse.json(
-          {
-            error: true,
-            message: `you are not allowed to use ${jsonBody?.model} model`,
-          },
-          {
-            status: 403,
-          },
-        );
-      }
-    } catch (e) {
-      console.error("[OpenAI] gpt4 filter", e);
+        isModelNotavailableInServer(config.customModels, model, [
+          azure ? ServiceProvider.Azure : ServiceProvider.OpenAI,
+          model,
+        ])
+      )
+        return fail(403, "Model not available");
+      body = text;
+    } catch {
+      return fail(400, "Invalid request");
     }
   }
 
+  const options: RequestInit & { duplex: "half" } = {
+    method: req.method,
+    headers,
+    body,
+    duplex: "half",
+  };
+  return fetchProvider(target.href, options);
+}
+
+// All provider requests use an isolated header set and reject redirects.
+// Never pass cookies, debug headers or provider error text back to a browser.
+export async function fetchProvider(url: string, options: RequestInit) {
   try {
-    const res = await fetch(fetchUrl, fetchOptions);
-
-    // Extract the OpenAI-Organization header from the response
-    const openaiOrganizationHeader = res.headers.get("OpenAI-Organization");
-
-    // Check if serverConfig.openaiOrgId is defined and not an empty string
-    if (serverConfig.openaiOrgId && serverConfig.openaiOrgId.trim() !== "") {
-      // If openaiOrganizationHeader is present, log it; otherwise, log that the header is not present
-      console.log("[Org ID]", openaiOrganizationHeader);
-    } else {
-      console.log("[Org ID] is not set up.");
+    const target = new URL(url);
+    if (target.protocol !== "https:" || target.username || target.password) {
+      return fail(503, "Unsupported provider configuration");
     }
-
-    // to prevent browser prompt for credentials
-    const newHeaders = new Headers(res.headers);
-    newHeaders.delete("www-authenticate");
-    // to disable nginx buffering
-    newHeaders.set("X-Accel-Buffering", "no");
-
-    // Conditionally delete the OpenAI-Organization header from the response if [Org ID] is undefined or empty (not setup in ENV)
-    // Also, this is to prevent the header from being sent to the client
-    if (!serverConfig.openaiOrgId || serverConfig.openaiOrgId.trim() === "") {
-      newHeaders.delete("OpenAI-Organization");
-    }
-
-    // The latest version of the OpenAI API forced the content-encoding to be "br" in json response
-    // So if the streaming is disabled, we need to remove the content-encoding header
-    // Because Vercel uses gzip to compress the response, if we don't remove the content-encoding header
-    // The browser will try to decode the response with brotli and fail
-    newHeaders.delete("content-encoding");
-
-    return new Response(res.body, {
-      status: res.status,
-      statusText: res.statusText,
-      headers: newHeaders,
+    const response = await fetch(target.href, {
+      ...options,
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(600_000),
     });
-  } finally {
-    clearTimeout(timeoutId);
+    if (!response.ok) {
+      // Upstream errors may include credentials or sensitive request details.
+      await response.body?.cancel();
+      return fail(
+        response.status >= 400 ? response.status : 502,
+        "Provider rejected the request",
+      );
+    }
+
+    const outgoing = new Headers({
+      "Cache-Control": "private, no-store",
+      "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff",
+    });
+    const type = response.headers.get("content-type");
+    if (type) outgoing.set("Content-Type", type);
+    return new Response(response.body, {
+      status: response.status,
+      headers: outgoing,
+    });
+  } catch {
+    return fail(502, "Provider unavailable");
   }
 }

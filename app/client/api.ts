@@ -252,116 +252,51 @@ export function getHeaders(ignoreHeaders: boolean = false) {
     };
   }
 
-  const clientConfig = getClientConfig();
-
-  function getConfig() {
-    const modelConfig = chatStore.currentSession().mask.modelConfig;
-    const isGoogle = modelConfig.providerName === ServiceProvider.Google;
-    const isAzure = modelConfig.providerName === ServiceProvider.Azure;
-    const isAnthropic = modelConfig.providerName === ServiceProvider.Anthropic;
-    const isBaidu = modelConfig.providerName == ServiceProvider.Baidu;
-    const isByteDance = modelConfig.providerName === ServiceProvider.ByteDance;
-    const isAlibaba = modelConfig.providerName === ServiceProvider.Alibaba;
-    const isMoonshot = modelConfig.providerName === ServiceProvider.Moonshot;
-    const isIflytek = modelConfig.providerName === ServiceProvider.Iflytek;
-    const isDeepSeek = modelConfig.providerName === ServiceProvider.DeepSeek;
-    const isXAI = modelConfig.providerName === ServiceProvider.XAI;
-    const isChatGLM = modelConfig.providerName === ServiceProvider.ChatGLM;
-    const isSiliconFlow =
-      modelConfig.providerName === ServiceProvider.SiliconFlow;
-    const isAI302 = modelConfig.providerName === ServiceProvider["302.AI"];
-    const isEnabledAccessControl = accessStore.enabledAccessControl();
-    const apiKey = isGoogle
-      ? accessStore.googleApiKey
-      : isAzure
-      ? accessStore.azureApiKey
-      : isAnthropic
-      ? accessStore.anthropicApiKey
-      : isByteDance
-      ? accessStore.bytedanceApiKey
-      : isAlibaba
-      ? accessStore.alibabaApiKey
-      : isMoonshot
-      ? accessStore.moonshotApiKey
-      : isXAI
-      ? accessStore.xaiApiKey
-      : isDeepSeek
-      ? accessStore.deepseekApiKey
-      : isChatGLM
-      ? accessStore.chatglmApiKey
-      : isSiliconFlow
-      ? accessStore.siliconflowApiKey
-      : isIflytek
-      ? accessStore.iflytekApiKey && accessStore.iflytekApiSecret
+  const provider = chatStore.currentSession().mask.modelConfig.providerName;
+  // Never fall back to the user's OpenAI key for another provider.
+  const keys = new Map<ServiceProvider, string>([
+    [ServiceProvider.OpenAI, accessStore.openaiApiKey],
+    [ServiceProvider.Azure, accessStore.azureApiKey],
+    [ServiceProvider.Google, accessStore.googleApiKey],
+    [ServiceProvider.Anthropic, accessStore.anthropicApiKey],
+    [ServiceProvider.ByteDance, accessStore.bytedanceApiKey],
+    [ServiceProvider.Alibaba, accessStore.alibabaApiKey],
+    [ServiceProvider.Moonshot, accessStore.moonshotApiKey],
+    [ServiceProvider.XAI, accessStore.xaiApiKey],
+    [ServiceProvider.DeepSeek, accessStore.deepseekApiKey],
+    [ServiceProvider.ChatGLM, accessStore.chatglmApiKey],
+    [ServiceProvider.SiliconFlow, accessStore.siliconflowApiKey],
+    [ServiceProvider["302.AI"], accessStore.ai302ApiKey],
+    [
+      ServiceProvider.Iflytek,
+      accessStore.iflytekApiKey && accessStore.iflytekApiSecret
         ? accessStore.iflytekApiKey + ":" + accessStore.iflytekApiSecret
-        : ""
-      : isAI302
-      ? accessStore.ai302ApiKey
-      : accessStore.openaiApiKey;
-    return {
-      isGoogle,
-      isAzure,
-      isAnthropic,
-      isBaidu,
-      isByteDance,
-      isAlibaba,
-      isMoonshot,
-      isIflytek,
-      isDeepSeek,
-      isXAI,
-      isChatGLM,
-      isSiliconFlow,
-      isAI302,
-      apiKey,
-      isEnabledAccessControl,
-    };
-  }
-
-  function getAuthHeader(): string {
-    return isAzure
-      ? "api-key"
-      : isAnthropic
-      ? "x-api-key"
-      : isGoogle
-      ? "x-goog-api-key"
-      : "Authorization";
-  }
-
-  const {
-    isGoogle,
-    isAzure,
-    isAnthropic,
-    isBaidu,
-    isByteDance,
-    isAlibaba,
-    isMoonshot,
-    isIflytek,
-    isDeepSeek,
-    isXAI,
-    isChatGLM,
-    isSiliconFlow,
-    isAI302,
-    apiKey,
-    isEnabledAccessControl,
-  } = getConfig();
-  // when using baidu api in app, not set auth header
-  if (isBaidu && clientConfig?.isApp) return headers;
-
-  const authHeader = getAuthHeader();
-
+        : "",
+    ],
+  ]);
+  const nativeHeaders = new Map<ServiceProvider, string>([
+    [ServiceProvider.Azure, "api-key"],
+    [ServiceProvider.Anthropic, "x-api-key"],
+    [ServiceProvider.Google, "x-goog-api-key"],
+  ]);
+  const authHeader = nativeHeaders.get(provider) || "Authorization";
   const bearerToken = getBearerToken(
-    apiKey,
-    isAzure || isAnthropic || isGoogle,
+    keys.get(provider) || "",
+    nativeHeaders.has(provider),
   );
-
   if (bearerToken) {
     headers[authHeader] = bearerToken;
-  } else if (isEnabledAccessControl && validString(accessStore.accessCode)) {
+  } else if (
+    !accessStore.useCustomConfig &&
+    !getClientConfig()?.isApp &&
+    accessStore.enabledAccessControl() &&
+    validString(accessStore.accessCode)
+  ) {
+    // A site access code belongs only at this site's built-in API.
     headers["Authorization"] = getBearerToken(
       ACCESS_CODE_PREFIX + accessStore.accessCode,
     );
   }
-
   return headers;
 }
 

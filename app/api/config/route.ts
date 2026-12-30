@@ -22,7 +22,9 @@ declare global {
 }
 
 async function handle() {
-  return NextResponse.json(DANGER_CONFIG);
+  return NextResponse.json(DANGER_CONFIG, {
+    headers: { "Cache-Control": "private, no-store" },
+  });
 }
 
 export const GET = handle;

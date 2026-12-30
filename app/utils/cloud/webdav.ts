@@ -21,17 +21,10 @@ export function createWebDavClient(store: SyncStore) {
         const success = [201, 200, 404, 405, 301, 302, 307, 308].includes(
           res.status,
         );
-        console.log(
-          `[WebDav] check ${success ? "success" : "failed"}, ${res.status} ${
-            res.statusText
-          }`,
-        );
         return success;
-      } catch (e) {
-        console.error("[WebDav] failed to check", e);
+      } catch {
+        return false;
       }
-
-      return false;
     },
 
     async get(key: string) {
@@ -39,8 +32,6 @@ export function createWebDavClient(store: SyncStore) {
         method: "GET",
         headers: this.headers(),
       });
-
-      console.log("[WebDav] get key = ", key, res.status, res.statusText);
 
       if (404 == res.status) {
         return "";
@@ -55,8 +46,6 @@ export function createWebDavClient(store: SyncStore) {
         headers: this.headers(),
         body: value,
       });
-
-      console.log("[WebDav] set key = ", key, res.status, res.statusText);
     },
 
     headers() {
